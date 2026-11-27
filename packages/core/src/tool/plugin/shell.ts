@@ -505,6 +505,10 @@ export const Plugin = {
                   const target = yield* restore(
                     Effect.raceFirst(access.resolve({ path: cwd, kind: "directory" }), stoppedBeforeStart),
                   )
+                  if (sandbox.enabled && target.environment.id !== environment.id)
+                    return yield* new ToolFailure({
+                      message: "Remote machine commands are unavailable while sandboxing is enabled.",
+                    })
                   const info = yield* shell.create(
                     {
                       command: input.command,
