@@ -1,13 +1,14 @@
 export * as SandboxPolicy from "./policy.js"
 
 import path from "node:path"
+import { Effect } from "effect"
 
 /** Host-owned settings; project configuration and tool input cannot change these. */
 export interface Options {
   readonly enabled?: boolean
   readonly approval?: "on-request" | "never"
   readonly fullDiskRead?: boolean
-  readonly allowGitWrites?: boolean
+  readonly allowRootGitWrites?: boolean
   readonly linux?: { readonly binary?: string }
   readonly readableRoots?: readonly string[]
   readonly writableRoots?: readonly string[]
@@ -16,7 +17,7 @@ export interface Options {
 export interface Policy {
   readonly directory: string
   readonly fullDiskRead: boolean
-  readonly allowGitWrites?: boolean
+  readonly allowRootGitWrites?: boolean
   readonly readableRoots: readonly string[]
   readonly writableRoots: readonly string[]
   readonly protectedPaths: readonly string[]
@@ -31,11 +32,36 @@ export interface Policy {
   readonly scratch: string
 }
 
-/** A final argv launch, constructed after hooks and authorization. */
-export interface Launch {
+/** A command with its final argv and environment. */
+export interface Command {
   readonly command: string
   readonly args: readonly string[]
   readonly env: Record<string, string | undefined>
+}
+
+export type Launch = Command | { readonly acquire: () => Promise<LaunchLease> }
+
+export interface LaunchLease extends AsyncDisposable {
+  readonly command: Command
+  readonly release: () => Promise<void>
+}
+
+export function lease(command: Command, release: () => Promise<void> = async () => {}): LaunchLease {
+  return { command, release, [Symbol.asyncDispose]: release }
+}
+
+export async function acquire(launch: Launch) {
+  return "acquire" in launch ? launch.acquire() : lease(launch)
+}
+
+export function acquireScoped(launch: Launch) {
+  return Effect.acquireRelease(
+    Effect.tryPromise(() => acquire(launch)),
+    (lease) =>
+      Effect.tryPromise(lease.release).pipe(
+        Effect.catch((cause) => Effect.logWarning("Could not clean up sandbox mount targets", { cause })),
+      ),
+  )
 }
 
 // Do not forward the harness's credentials or shell startup injections to agent code.

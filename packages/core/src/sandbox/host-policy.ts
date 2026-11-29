@@ -52,11 +52,24 @@ export async function policy(
         `${file}-journal`,
       ])
     : []
+  // Config discovery checks these directories at the Location and its ancestors.
+  // An extra writable root can expose an ancestor between itself and the Location.
+  const projectRoots = new Set(writableRoots)
+  for (
+    let parent = path.dirname(directory);
+    parent !== path.dirname(parent) && writableRoots.some((root) => contains(root, parent));
+    parent = path.dirname(parent)
+  ) {
+    projectRoots.add(parent)
+  }
   const protectedPaths = [
     path.join(scratch, ".runtime"),
+    ...[...projectRoots].flatMap((root) => [".opencode", ".agents", ".claude"].map((name) => path.join(root, name))),
     ...writableRoots.flatMap((root) => [
-      ...(options.allowGitWrites && contains(directory, root) ? [] : [path.join(root, ".git")]),
-      ...[".opencode", ".agents", ".codex", ".aws", ".ssh"].map((name) => path.join(root, name)),
+      ...(protectGitRoot(root, { directory, scratch, allowRootGitWrites: options.allowRootGitWrites })
+        ? [path.join(root, ".git")]
+        : []),
+      ...[".codex", ".aws", ".ssh"].map((name) => path.join(root, name)),
       ...["opencode.json", "opencode.jsonc"].map((name) => path.join(root, name)),
     ]),
     ...hostPaths,
@@ -76,7 +89,7 @@ export async function policy(
   return {
     directory,
     fullDiskRead: options.fullDiskRead ?? false,
-    ...(options.allowGitWrites ? { allowGitWrites: true } : {}),
+    ...(options.allowRootGitWrites ? { allowRootGitWrites: true } : {}),
     readableRoots,
     writableRoots,
     protectedPaths: [...new Set([...protectedPaths, ...aliases])],
@@ -118,6 +131,45 @@ export async function references(
       `^${escapedData}/[^/]+\\.([dD][bB]|[sS][qQ][lL][iI][tT][eE]3?)(-([wW][aA][lL]|[sS][hH][mM]|[jJ][oO][uU][rR][nN][aA][lL]))?$`,
     ],
   }
+}
+
+function protectGitRoot(
+  root: string,
+  policy: Pick<SandboxPolicy.Policy, "directory" | "scratch" | "allowRootGitWrites">,
+) {
+  return root !== policy.scratch && !(policy.allowRootGitWrites && contains(policy.directory, root))
+}
+
+// Only inspect .git directly under protected writable roots. A worktree or submodule can
+// use a pointer file whose backing directory also needs write protection.
+export async function gitDirectories(policy: SandboxPolicy.Policy) {
+  const targets = await Promise.all(
+    policy.writableRoots.map(async (root) => {
+      if (!protectGitRoot(root, policy)) return []
+      const marker = path.join(root, ".git")
+      const metadata = await fs.lstat(marker).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined
+        throw error
+      })
+      if (!metadata) return []
+      if (metadata.isSymbolicLink()) return [await canonicalPath(marker)]
+      if (!metadata.isFile()) return []
+      const handle = await fs.open(marker, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+      try {
+        if (!(await handle.stat()).isFile()) throw new Error("Git metadata changed during sandbox setup")
+        const bytes = Buffer.alloc(4096)
+        const { bytesRead } = await handle.read(bytes)
+        const pointer = /^gitdir: (.+)\r?$/.exec(bytes.toString("utf8", 0, bytesRead).split("\n", 1)[0])
+        if (!pointer) return []
+        if (bytesRead === bytes.length && !bytes.includes(10)) throw new Error("Git directory pointer is too long")
+        const destination = path.resolve(root, pointer[1].trimEnd())
+        return [destination, await canonicalPath(destination)]
+      } finally {
+        await handle.close()
+      }
+    }),
+  )
+  return targets.flat()
 }
 
 export function contains(root: string, target: string) {

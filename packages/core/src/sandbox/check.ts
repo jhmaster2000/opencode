@@ -7,7 +7,7 @@ import { AppProcess } from "@opencode/util/process"
 import type { SandboxBackend } from "./backend.js"
 import { SandboxFileWorker } from "./file-worker.js"
 import { SandboxFileProtocol } from "./file-protocol.js"
-import type { SandboxPolicy } from "./policy.js"
+import { SandboxPolicy } from "./policy.js"
 
 /** Apply the real profile, then boot the embedded runtime without running project code. */
 export const run = Effect.fn("SandboxCheck.run")(function* (
@@ -16,7 +16,8 @@ export const run = Effect.fn("SandboxCheck.run")(function* (
   helper = true,
 ) {
   const subprocess = yield* AppProcess.Service
-  const launch = yield* Effect.tryPromise(async () => backend.probe(policy))
+  const probe = yield* Effect.tryPromise(async () => backend.probe(policy))
+  const { command: launch } = yield* SandboxPolicy.acquireScoped(probe)
   yield* subprocess
     .run(
       ChildProcess.make(launch.command, launch.args, {
@@ -36,9 +37,10 @@ export const run = Effect.fn("SandboxCheck.run")(function* (
       ),
     )
   if (!helper) return
-  const worker = yield* Effect.tryPromise(async () =>
+  const workerLaunch = yield* Effect.tryPromise(async () =>
     backend.fileLaunch(policy, await fs.realpath(process.execPath), SandboxFileWorker.configured(policy)),
   )
+  const { command: worker } = yield* SandboxPolicy.acquireScoped(workerLaunch)
   yield* subprocess
     .run(ChildProcess.make(worker.command, worker.args, { cwd: policy.scratch, env: worker.env, extendEnv: false }), {
       stdin: JSON.stringify({ op: "stat", path: policy.directory }),
@@ -63,4 +65,4 @@ export const run = Effect.fn("SandboxCheck.run")(function* (
           : Effect.fail(new Error("Sandbox file runtime did not return its startup probe")),
       ),
     )
-})
+}, Effect.scoped)

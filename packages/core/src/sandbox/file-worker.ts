@@ -71,9 +71,7 @@ void (async () => {
         ? path.join(await resolve(path.dirname(lexical)), path.basename(lexical))
         : await resolve(lexical);
       for (const value of [lexical, canonical]) {
-        const workspaceGit = !writePolicy.allowGitWrites && contains(writePolicy.directory, value) &&
-          path.relative(writePolicy.directory, value).split(path.sep).includes(".git");
-        if (workspaceGit || !writePolicy.writableRoots.some((root) => contains(root, value)) ||
+        if (!writePolicy.writableRoots.some((root) => contains(root, value)) ||
             writePolicy.protectedPaths.some((root) => contains(root, value)) ||
             writePolicy.unreadablePaths.some((root) => contains(root, value)) ||
             (request.operation === "remove" && (writePolicy.writableRoots.includes(value) || writePolicy.protectedPaths.some((root) => contains(value, root)))))

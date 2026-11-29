@@ -27,7 +27,10 @@ const fixture = Effect.gen(function* () {
   yield* Effect.promise(() => Promise.all(Object.values(host).map((value) => fs.mkdir(value))))
   const run = (policy: SandboxPolicy.Policy, command: string, args: string[]) =>
     Effect.promise(async () => {
-      const launch = await backend!.launch(policy, command, args, SandboxPolicy.environment(process.env, host.scratch))
+      await using lease = await SandboxPolicy.acquire(
+        await backend!.launch(policy, command, args, SandboxPolicy.environment(process.env, host.scratch)),
+      )
+      const launch = lease.command
       return Bun.spawnSync([launch.command, ...launch.args], { cwd: host.directory, env: launch.env })
     })
   return { host, run }

@@ -1,6 +1,7 @@
 import { Effect } from "effect"
 import { ChildProcess } from "effect/process"
 import type { AppProcess } from "@opencode/util/process"
+import { SandboxPolicy } from "../sandbox/policy.js"
 import type { Sandbox } from "../sandbox.js"
 
 /** Both formatter probes and formatting must cross the same execution boundary. */
@@ -17,7 +18,8 @@ export const run = Effect.fn("FormatterProcess.run")(function* (input: {
     args: input.command.slice(1),
     env: { ...process.env, ...input.environment },
   }
-  const confined = input.sandbox.enabled ? yield* input.sandbox.command(launch, input.directory) : undefined
+  const spec = input.sandbox.enabled ? yield* input.sandbox.command(launch, input.directory) : undefined
+  const confined = spec ? (yield* SandboxPolicy.acquireScoped(spec)).command : undefined
   return yield* input.processes.run(
     ChildProcess.make(confined?.command ?? launch.command, confined?.args ?? launch.args, {
       cwd: input.directory,
@@ -28,6 +30,6 @@ export const run = Effect.fn("FormatterProcess.run")(function* (input: {
       stderr: input.quiet ? "ignore" : "pipe",
     }),
   )
-})
+}, Effect.scoped)
 
 export * as FormatterProcess from "./process.js"

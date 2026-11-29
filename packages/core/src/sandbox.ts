@@ -18,12 +18,13 @@ import type { SandboxFiles } from "./sandbox/files.js"
 
 export type Options = SandboxPolicy.Options
 export type Launch = SandboxPolicy.Launch
+export type Command = SandboxPolicy.Command
 
 export const Options = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean),
   approval: Schema.optional(Schema.Literals(["on-request", "never"])),
   fullDiskRead: Schema.optional(Schema.Boolean),
-  allowGitWrites: Schema.optional(Schema.Boolean),
+  allowRootGitWrites: Schema.optional(Schema.Boolean),
   linux: Schema.optional(Schema.Struct({ binary: Schema.optional(Schema.String) })),
   readableRoots: Schema.optional(Schema.Array(Schema.String)),
   writableRoots: Schema.optional(Schema.Array(Schema.String)),
@@ -52,7 +53,7 @@ export interface Interface {
   readonly checkLocation: (target: Location.Ref) => Effect.Effect<void, UnavailableError>
   readonly files: Effect.Effect<SandboxFiles.Interface, UnavailableError>
   readonly search: (command: string, cwd?: string) => Effect.Effect<Launch, UnavailableError>
-  readonly command: (input: Launch, cwd?: string) => Effect.Effect<Launch, UnavailableError>
+  readonly command: (input: Command, cwd?: string) => Effect.Effect<Launch, UnavailableError>
   readonly prepare: (invocation: ShellCreateBefore, escalated: boolean) => Effect.Effect<Launch, UnavailableError>
 }
 
@@ -272,7 +273,7 @@ export const configured = (input?: Options) => {
             }),
         })
 
-        const command = Effect.fn("Sandbox.command")(function* (input: Launch, cwd?: string) {
+        const command = Effect.fn("Sandbox.command")(function* (input: Command, cwd?: string) {
           if (!enabled || !backend || !policy || !scratch)
             return yield* new UnavailableError({
               message: "Command sandboxing requires a supported local execution host.",

@@ -7,7 +7,8 @@ import path from "node:path"
 import { promisify } from "node:util"
 import { SandboxBackend } from "./backend.js"
 import { SandboxHostPolicy } from "./host-policy.js"
-import type { SandboxPolicy } from "./policy.js"
+import { LinuxMountTargets } from "./linux-mount-targets.js"
+import { SandboxPolicy } from "./policy.js"
 
 const runtime = [
   "/bin",
@@ -47,48 +48,6 @@ type Entry = {
 const entry = (path: string, access: Entry["access"]): Entry => ({ path, access })
 const unique = (paths: readonly string[]) => [...new Set(paths)].sort()
 
-async function gitMetadata(workspace: string, excluded: readonly string[]) {
-  const pending = [workspace]
-  const protectedPaths = new Set<string>()
-  while (pending.length) {
-    const directory = pending.pop()!
-    if (excluded.some((root) => SandboxHostPolicy.contains(root, directory))) continue
-    let children
-    try {
-      children = await fs.readdir(directory, { withFileTypes: true })
-    } catch (error) {
-      // Unreadable directories are already unavailable to processes running as this user.
-      if (["ENOENT", "ENOTDIR", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) continue
-      throw error
-    }
-    for (const child of children) {
-      const target = path.join(directory, child.name)
-      if (child.name !== ".git") {
-        if (child.isDirectory()) pending.push(target)
-        continue
-      }
-      protectedPaths.add(target)
-      if (!child.isFile()) continue
-      // Linked worktrees and submodules store the real Git directory in this pointer file.
-      const handle = await fs.open(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
-      try {
-        if (!(await handle.stat()).isFile()) throw new Error("Git metadata changed during sandbox setup")
-        const bytes = Buffer.alloc(4096)
-        const { bytesRead } = await handle.read(bytes)
-        const pointer = /^gitdir: (.+)\r?$/m.exec(bytes.toString("utf8", 0, bytesRead))
-        if (!pointer) continue
-        if (bytesRead === bytes.length && !bytes.includes(10)) throw new Error("Git directory pointer is too long")
-        const destination = path.resolve(directory, pointer[1].trimEnd())
-        protectedPaths.add(destination)
-        protectedPaths.add(await SandboxHostPolicy.canonicalPath(destination))
-      } finally {
-        await handle.close()
-      }
-    }
-  }
-  return [...protectedPaths]
-}
-
 export async function profile(policy: SandboxPolicy.Policy, executable: string) {
   const denied = unique([...policy.unreadablePaths, ...(policy.referenceDeniedPaths ?? [])])
   const data = policy.referenceDataDirectory
@@ -123,11 +82,7 @@ export async function profile(policy: SandboxPolicy.Policy, executable: string) 
           ),
       ),
   )
-  const protectedPaths = unique([
-    ...policy.protectedPaths,
-    executable,
-    ...(policy.allowGitWrites ? [] : await gitMetadata(policy.directory, denied)),
-  ])
+  const protectedPaths = unique([...policy.protectedPaths, executable])
   // Only explicit public references can reopen a path beneath the data directory mask.
   const hidden = (value: string) => denied.some((root) => SandboxHostPolicy.contains(root, value))
   const writable = (value: string) =>
@@ -356,16 +311,22 @@ async function denyFile(scratch: string) {
   return file
 }
 
-async function mounts(policy: SandboxPolicy.Policy, executable: string) {
+async function mounts(
+  policy: SandboxPolicy.Policy,
+  executable: string,
+  register: (target: string, kind?: "file" | "directory") => Promise<boolean>,
+) {
   const fileMask = await denyFile(policy.scratch)
   const entries = await profile(policy, executable)
   const args = policy.fullDiskRead ? [] : ["--tmpfs", "/"]
   const depth = (value: string) => value.split("/").length
   const effective = new Map(entries.map((item) => [item.path, item.access]))
   const reopenedMasks: string[] = []
+  const syntheticParents: string[] = []
   for (const [target, access] of [...effective].sort(([a], [b]) => depth(a) - depth(b))) {
     // Always replace the host device and process trees with fresh isolated mounts.
     if (["/dev", "/proc"].some((root) => SandboxHostPolicy.contains(root, target))) continue
+    if (syntheticParents.some((root) => SandboxHostPolicy.contains(root, target))) continue
     const metadata = await fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined
       throw error
@@ -373,6 +334,43 @@ async function mounts(policy: SandboxPolicy.Policy, executable: string) {
     const insideWrite = policy.writableRoots.some((root) => SandboxHostPolicy.contains(root, target))
     if (insideWrite && metadata && (await fs.realpath(target)) !== target)
       throw new Error(`Cannot enforce Linux sandbox mount through a writable symlink: ${target}`)
+    const protectedTarget = access === "deny" || (access === "read" && policy.protectedPaths.includes(target))
+    if (insideWrite && protectedTarget) {
+      // A writable bind exposes the real workspace so edits persist immediately.
+      // Bubblewrap can protect a reserved name only by mounting over an existing
+      // destination. Skipping an absent name would let the command create it,
+      // and a private overlay would redirect ordinary edits away from the workspace.
+      // Reserve the destination for the command's lifetime and clean it up on exit.
+      let mount = target
+      for (
+        let parent = path.dirname(target);
+        policy.writableRoots.some((root) => SandboxHostPolicy.contains(root, parent));
+        parent = path.dirname(parent)
+      ) {
+        const parentInfo = await fs.lstat(parent).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error
+        })
+        if (parentInfo?.isDirectory() && !(await register(parent))) break
+        if (parentInfo && !parentInfo.isDirectory()) throw new Error(`Invalid sandbox mount parent: ${parent}`)
+        mount = parent
+      }
+
+      const isConfig = ["opencode.json", "opencode.jsonc"].includes(path.basename(target))
+      const kind =
+        mount !== target || metadata?.isDirectory() || (!metadata && access === "read" && !isConfig)
+          ? "directory"
+          : "file"
+      if (await register(mount, kind)) {
+        if (kind === "directory") {
+          args.push("--perms", access === "deny" ? "000" : "555", "--tmpfs", mount, "--remount-ro", mount)
+          syntheticParents.push(mount)
+        } else {
+          args.push("--ro-bind", access === "deny" ? fileMask : "/dev/null", mount)
+        }
+        continue
+      }
+      if (!metadata) throw new Error(`Protected sandbox mount target changed: ${target}`)
+    }
     if (access === "deny") {
       if (metadata?.isDirectory()) {
         const reopened = entries.some(
@@ -395,13 +393,6 @@ async function mounts(policy: SandboxPolicy.Policy, executable: string) {
     }
     if (metadata) args.push(access === "write" ? "--bind" : "--ro-bind", target, target)
     else if (access === "write") throw new Error(`Missing writable sandbox root: ${target}`)
-    else if (insideWrite && policy.protectedPaths.includes(target)) {
-      if (["opencode.json", "opencode.jsonc"].includes(path.basename(target))) {
-        args.push("--ro-bind", "/dev/null", target)
-      } else {
-        args.push("--perms", "555", "--tmpfs", target, "--remount-ro", target)
-      }
-    }
   }
   if (!policy.fullDiskRead) {
     for (const alias of policy.referenceAliases ?? []) {
@@ -430,29 +421,43 @@ export async function backend(
   const roots = await SandboxHostPolicy.roots(writableRoots)
   const filter = seccomp()
   const { executable, candidate } = await selectBubblewrap(filter, fallback, roots, override)
-  const launch: SandboxBackend.Launcher = async (policy, command, args, env, cwd) => {
+  const launch = SandboxBackend.protectGitMetadata(async (policy, command, args, env, cwd) => {
     if (!override) protectBinary(policy.writableRoots, executable, candidate)
+    const registry = LinuxMountTargets.directory()
+    if (policy.writableRoots.some((root) => SandboxHostPolicy.contains(root, registry)))
+      throw new Error("Sandbox writable roots cannot contain the mount registry")
+    const directory = cwd ? await fs.realpath(cwd) : policy.directory
     return {
-      command: "/bin/sh",
-      args: [
-        "-c",
-        launchScript,
-        "opencode-sandbox",
-        filter,
-        executable,
-        ...flags,
-        ...(await mounts(policy, executable)),
-        "--seccomp",
-        "4",
-        "--chdir",
-        cwd ? await fs.realpath(cwd) : policy.directory,
-        "--",
-        command,
-        ...args,
-      ],
-      env,
+      acquire: async () => {
+        const mountsLease = await LinuxMountTargets.acquire(registry, (register) =>
+          mounts({ ...policy, unreadablePaths: [...policy.unreadablePaths, registry] }, executable, register),
+        )
+        return SandboxPolicy.lease(
+          {
+            command: "/bin/sh",
+            args: [
+              "-c",
+              launchScript,
+              "opencode-sandbox",
+              filter,
+              executable,
+              ...flags,
+              ...mountsLease.value,
+              "--seccomp",
+              "4",
+              "--chdir",
+              directory,
+              "--",
+              command,
+              ...args,
+            ],
+            env,
+          },
+          mountsLease.release,
+        )
+      },
     }
-  }
+  })
   return {
     name: "Linux Bubblewrap",
     executable,

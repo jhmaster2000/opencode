@@ -8,6 +8,7 @@ import { collectStream, waitForAbort } from "@opencode/util/process"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import type { Environment } from "./environment/index.js"
 import { NonNegativeInt, PositiveInt, RelativePath } from "./schema.js"
+import { SandboxPolicy } from "./sandbox/policy.js"
 import { Sandbox } from "./sandbox.js"
 import { RipgrepBinary } from "./ripgrep/binary.js"
 
@@ -141,7 +142,11 @@ const make = (sandbox?: Sandbox.Interface) =>
                 : yield* input.environment.rg.pipe(
                     Effect.mapError((cause) => failure(`Unable to resolve ripgrep on ${input.environment.id}`, cause)),
                   )
-          const launch = sandbox?.enabled ? yield* sandbox.search(executable, input.cwd) : undefined
+          const spec = sandbox?.enabled ? yield* sandbox.search(executable, input.cwd) : undefined
+          const launch = spec
+            ? (yield* SandboxPolicy.acquireScoped(spec).pipe(Effect.mapError((cause) => failure(String(cause)))))
+                .command
+            : undefined
           const handle = yield* input.environment.spawner.spawn(
             ChildProcess.make(launch?.command ?? executable, [...(launch?.args ?? []), ...input.args], {
               cwd: input.cwd,

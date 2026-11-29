@@ -11,6 +11,7 @@ import { AbsolutePath } from "../src/schema"
 import { Project } from "../src/project"
 import { ChildProcess } from "effect/process"
 import { Sandbox } from "../src/sandbox"
+import { SandboxPolicy } from "../src/sandbox/policy"
 import { SandboxBackend } from "../src/sandbox/backend"
 import { SandboxHostPolicy } from "../src/sandbox/host-policy"
 import { SandboxFiles } from "../src/sandbox/files"
@@ -112,7 +113,9 @@ transport("helper startup ignores workspace and scratch configuration and does n
       yield* Effect.promise(() => fs.writeFile(path.join(directory, ".env"), 'BUN_OPTIONS="--preload ./inject.js"'))
     }
     expect(
-      Object.keys(helper.launch.env).some((name) => /TOKEN|SECRET|OPENCODE_|NODE_OPTIONS|BUN_OPTIONS/.test(name)),
+      Object.keys((yield* SandboxPolicy.acquireScoped(helper.launch)).command.env).some((name) =>
+        /TOKEN|SECRET|OPENCODE_|NODE_OPTIONS|BUN_OPTIONS/.test(name),
+      ),
     ).toBe(false)
     yield* helper.files.write("relative-file", new Uint8Array([1]))
     expect((yield* helper.files.stat("relative-file")).size).toBe(1)
@@ -162,10 +165,11 @@ transport("the worker validates requests independently before mutation", () =>
       { op: "write", path: "relative", data: "" },
       { op: "read", path: target, range: { offset: Number.MAX_SAFE_INTEGER, length: 1 } },
     ]) {
+      const { command: launch } = yield* SandboxPolicy.acquireScoped(helper.launch)
       const reply = yield* helper.process.run(
-        ChildProcess.make(helper.launch.command, helper.launch.args, {
+        ChildProcess.make(launch.command, launch.args, {
           cwd: helper.host.scratch,
-          env: helper.launch.env,
+          env: launch.env,
           extendEnv: false,
         }),
         { stdin: JSON.stringify(request), maxOutputBytes: 8192, maxErrorBytes: 8192 },
@@ -406,8 +410,8 @@ kernel("configured search copies only its executable and protects it in the shel
     yield* Effect.promise(() => fs.writeFile(executable, "trusted binary bytes"))
     yield* Effect.gen(function* () {
       const sandbox = yield* Sandbox.Service
-      const launch = yield* sandbox.search(executable)
-      const again = yield* sandbox.search(executable)
+      const launch = (yield* SandboxPolicy.acquireScoped(yield* sandbox.search(executable))).command
+      const again = (yield* SandboxPolicy.acquireScoped(yield* sandbox.search(executable))).command
       expect(again).toEqual(launch)
       const scratch = launch.env.HOME!
       const runtime = path.join(scratch, ".runtime")
@@ -420,16 +424,18 @@ kernel("configured search copies only its executable and protects it in the shel
       expect(yield* Effect.promise(() => fs.readFile(path.join(directory, binaries[0]), "utf8"))).toBe(
         "trusted binary bytes",
       )
-      const shell = yield* sandbox.prepare(
-        {
-          shell: "/bin/sh",
-          command: `if printf blocked > '${directory}/probe'; then exit 1; fi; ! cat '${executable}'`,
-          env: {},
-          cwd: helper.root,
-          timeout: 30_000,
-        },
-        false,
-      )
+      const shell = (yield* SandboxPolicy.acquireScoped(
+        yield* sandbox.prepare(
+          {
+            shell: "/bin/sh",
+            command: `if printf blocked > '${directory}/probe'; then exit 1; fi; ! cat '${executable}'`,
+            env: {},
+            cwd: helper.root,
+            timeout: 30_000,
+          },
+          false,
+        ),
+      )).command
       const result = Bun.spawnSync([shell.command, ...shell.args], { cwd: helper.root, env: shell.env })
       expect(result.exitCode).toBe(0)
     }).pipe(

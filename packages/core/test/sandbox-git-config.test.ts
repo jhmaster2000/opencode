@@ -45,32 +45,40 @@ native("discovers trusted Git config origins and permits only those files inside
       fs.writeFile(path.join(host.directory, ".git", "config"), "[core]\n  repositoryformatversion = 0\n"),
     )
     const policy = yield* Effect.promise(() => backend!.policy(host, {}, files))
-    const launch = yield* Effect.promise(async () =>
-      backend!.launch(policy, "git", ["status", "--short"], SandboxPolicy.environment(env, host.scratch)),
-    )
+    const launch = (yield* SandboxPolicy.acquireScoped(
+      yield* Effect.promise(async () =>
+        backend!.launch(policy, "git", ["status", "--short"], SandboxPolicy.environment(env, host.scratch)),
+      ),
+    )).command
     const status = Bun.spawnSync([launch.command, ...launch.args], { cwd: host.directory, env: launch.env })
     expect({ exit: status.exitCode, stderr: status.stderr.toString() }).toEqual({ exit: 0, stderr: "" })
-    const blocked = yield* Effect.promise(async () =>
-      backend!.launch(policy, "/bin/cat", [secret], SandboxPolicy.environment(env, host.scratch)),
-    )
+    const blocked = (yield* SandboxPolicy.acquireScoped(
+      yield* Effect.promise(async () =>
+        backend!.launch(policy, "/bin/cat", [secret], SandboxPolicy.environment(env, host.scratch)),
+      ),
+    )).command
     expect(
       Bun.spawnSync([blocked.command, ...blocked.args], { cwd: host.directory, env: blocked.env }).exitCode,
     ).not.toBe(0)
-    const write = yield* Effect.promise(async () =>
-      backend!.launch(
-        policy,
-        "/bin/sh",
-        ["-c", `printf changed > '${global}'`],
-        SandboxPolicy.environment(env, host.scratch),
+    const write = (yield* SandboxPolicy.acquireScoped(
+      yield* Effect.promise(async () =>
+        backend!.launch(
+          policy,
+          "/bin/sh",
+          ["-c", `printf changed > '${global}'`],
+          SandboxPolicy.environment(env, host.scratch),
+        ),
       ),
-    )
+    )).command
     expect(Bun.spawnSync([write.command, ...write.args], { cwd: host.directory, env: write.env }).exitCode).not.toBe(0)
     const auth = path.join(host.data, "auth.json")
     yield* Effect.promise(() => fs.writeFile(auth, "[private]\n  key = secret\n"))
     const protectedPolicy = yield* Effect.promise(() => backend!.policy(host, {}, [...files, auth]))
-    const credential = yield* Effect.promise(async () =>
-      backend!.launch(protectedPolicy, "/bin/cat", [auth], SandboxPolicy.environment(env, host.scratch)),
-    )
+    const credential = (yield* SandboxPolicy.acquireScoped(
+      yield* Effect.promise(async () =>
+        backend!.launch(protectedPolicy, "/bin/cat", [auth], SandboxPolicy.environment(env, host.scratch)),
+      ),
+    )).command
     expect(
       Bun.spawnSync([credential.command, ...credential.args], { cwd: host.directory, env: credential.env }).exitCode,
     ).not.toBe(0)

@@ -6,7 +6,7 @@ import { ChildProcess } from "effect/process"
 import type { AppProcess } from "@opencode/util/process"
 import { EnvironmentFiles } from "../environment/files.js"
 import { SandboxFileProtocol } from "./file-protocol.js"
-import type { SandboxPolicy } from "./policy.js"
+import { SandboxPolicy } from "./policy.js"
 
 const decodeRequest = Schema.decodeUnknownEffect(SandboxFileProtocol.Request)
 const decodeReply = Schema.decodeUnknownEffect(Schema.fromJsonString(SandboxFileProtocol.Reply))
@@ -34,12 +34,15 @@ export function make(options: {
           path: request.path,
           cause: new Error("File helper request exceeds its collection limit"),
         })
-      const launch =
+      const spec =
         typeof options.launch === "function"
           ? yield* options
               .launch()
               .pipe(Effect.mapError((cause) => new EnvironmentFiles.Failed({ path: request.path, cause })))
           : options.launch
+      const { command: launch } = yield* SandboxPolicy.acquireScoped(spec).pipe(
+        Effect.mapError((cause) => new EnvironmentFiles.Failed({ path: request.path, cause })),
+      )
       const result = yield* options.process
         .run(
           ChildProcess.make(launch.command, launch.args, {
@@ -77,7 +80,7 @@ export function make(options: {
           cause: new Error("File helper returned a mismatched operation"),
         })
       return reply
-    })
+    }).pipe(Effect.scoped)
   const failure = (value: string, cause: unknown) => new EnvironmentFiles.Failed({ path: absolute(value), cause })
   const plain = (
     value: string,

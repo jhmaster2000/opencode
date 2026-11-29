@@ -3,9 +3,16 @@ import path from "node:path"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { isolatedEnv } from "./fixture/environment"
 
-test("server startup loads its options schema and rejects invalid sandbox settings", async () => {
+test("server startup rejects an invalid override of enabled sandbox settings", async () => {
   await using root = await tmpdir("opencode-cli-server-options-")
-  await Bun.write(path.join(root.path, "config", "opencode.jsonc"), '{ "experimental": { "sandbox": { "enabled": "invalid" } } }')
+  await Bun.write(
+    path.join(root.path, "config", "opencode.json"),
+    '{ "experimental": { "sandbox": { "enabled": true } } }',
+  )
+  await Bun.write(
+    path.join(root.path, "config", "opencode.jsonc"),
+    '{ "experimental": { "sandbox": { "enabled": "invalid" } } }',
+  )
   const child = Bun.spawn([process.execPath, "src/index.ts", "serve", "--stdio", "--port", "0"], {
     cwd: path.join(import.meta.dir, ".."),
     env: isolatedEnv(root.path),
@@ -18,8 +25,9 @@ test("server startup loads its options schema and rejects invalid sandbox settin
     new Response(child.stdout).text(),
     child.exited,
   ])
-  // Exercise the actual CLI package's dependency resolution before any listener is opened.
-  expect(stderr).toContain('Expected boolean')
+  // Validate the effective global configuration before any listener is opened.
+  expect(stderr).toContain("Invalid enabled shell sandbox configuration")
+  expect(stderr).toContain("Expected boolean")
   expect(stderr).toContain('["enabled"]')
   expect(stdout).toBe("")
   expect(code).toBe(1)

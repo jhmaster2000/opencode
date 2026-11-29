@@ -9,6 +9,7 @@ import { Reference } from "../src/reference"
 import { InstructionBuiltIns } from "../src/instructions/builtins"
 import { PluginInternal } from "../src/plugin/internal"
 import { Sandbox } from "../src/sandbox"
+import { SandboxPolicy } from "../src/sandbox/policy"
 import { AbsolutePath } from "../src/schema"
 import { Workspace } from "../src/workspace"
 import { location } from "./fixture/location"
@@ -103,11 +104,12 @@ native("environment instructions name the writable scratch directory used by san
       const scratch = sandbox.scratch
       if (!scratch) return yield* Effect.die("Sandbox did not create scratch")
       expect(instructions.text).toContain(`Prefer ${scratch} for temporary files`)
-      const command = yield* sandbox.command({
+      const spec = yield* sandbox.command({
         command: "/bin/sh",
         args: ["-c", 'printf "scratch" > "$TMPDIR/probe"; printf "%s" "$TMPDIR"'],
         env: {},
       })
+      const { command } = yield* SandboxPolicy.acquireScoped(spec)
       const result = Bun.spawnSync([command.command, ...command.args], { env: command.env, cwd: workspace })
       expect(result.exitCode).toBe(0)
       expect(result.stdout.toString()).toBe(scratch)
@@ -179,9 +181,11 @@ native("reference changes grant read-only shell, file, and search access without
     yield* Effect.gen(function* () {
       const sandbox = yield* Sandbox.Service
       const run = Effect.fnUntraced(function* (command: string) {
-        const launch = yield* sandbox.command({ command: "/bin/sh", args: ["-c", command], env: {} })
+        const launch = (yield* SandboxPolicy.acquireScoped(
+          yield* sandbox.command({ command: "/bin/sh", args: ["-c", command], env: {} }),
+        )).command
         return Bun.spawnSync([launch.command, ...launch.args], { cwd: workspace, env: launch.env })
-      })
+      }, Effect.scoped)
       expect((yield* run(`cat '${external}/readme'`)).exitCode).not.toBe(0)
       paths = [alias, repo, missing, untrusted]
       expect((yield* sandbox.status()).readableRoots).toContain(external)
@@ -189,7 +193,9 @@ native("reference changes grant read-only shell, file, and search access without
       expect((yield* run(`cat '${repo}/readme'`)).stdout.toString()).toBe("cached-reference")
       const files = yield* sandbox.files
       expect((yield* files.read(path.join(repo, "readme"))).bytes.toString()).toBe("cached-reference")
-      const search = yield* sandbox.search(process.env.OPENCODE_TEST_RIPGREP ?? Bun.which("rg")!)
+      const search = (yield* SandboxPolicy.acquireScoped(
+        yield* sandbox.search(process.env.OPENCODE_TEST_RIPGREP ?? Bun.which("rg")!),
+      )).command
       const found = Bun.spawnSync([search.command, ...search.args, "external", path.join(external, "readme")], {
         cwd: workspace,
         env: search.env,
@@ -214,7 +220,9 @@ native("reference changes grant read-only shell, file, and search access without
       paths = []
       expect((yield* run(`cat '${external}/readme'`)).exitCode).not.toBe(0)
       expect((yield* run(`cat '${repo}/readme'`)).exitCode).not.toBe(0)
-      const revoked = yield* sandbox.search(process.env.OPENCODE_TEST_RIPGREP ?? Bun.which("rg")!)
+      const revoked = (yield* SandboxPolicy.acquireScoped(
+        yield* sandbox.search(process.env.OPENCODE_TEST_RIPGREP ?? Bun.which("rg")!),
+      )).command
       expect(
         Bun.spawnSync([revoked.command, ...revoked.args, "external", path.join(external, "readme")], {
           cwd: workspace,
