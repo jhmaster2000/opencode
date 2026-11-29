@@ -240,16 +240,18 @@ worktreeIt.live("sandboxed worktree mutations cannot reach host services directl
       ["worktree_remove", { directory: location.directory, force: true }],
     ] as const) {
       // Disabling Code Mode exposes the same registered leaf as a direct tool.
-      const direct = yield* registry.snapshot([{ action: "execute", resource: "*", effect: "deny" }]).pipe(
-        Effect.flatMap((snapshot) =>
-          snapshot.execute({
-            sessionID: session.id,
-            ...toolIdentity,
-            call: { type: "tool-call", id: `direct-${name}`, name: `opencode_${name}`, input },
-          }),
-        ),
-        Effect.flip,
-      )
+      const direct = yield* registry
+        .snapshot(Permission.Policy.fromRules([{ action: "execute", resource: "*", effect: "deny" }]))
+        .pipe(
+          Effect.flatMap((snapshot) =>
+            snapshot.execute({
+              sessionID: session.id,
+              ...toolIdentity,
+              call: { type: "tool-call", id: `direct-${name}`, name: `opencode_${name}`, input },
+            }),
+          ),
+          Effect.flip,
+        )
       expect(direct.message).toContain("unavailable while sandboxing is enabled")
       const code = yield* executeTool(registry, {
         sessionID: session.id,

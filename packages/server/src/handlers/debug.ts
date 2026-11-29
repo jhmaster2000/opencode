@@ -3,7 +3,7 @@ import { Sandbox } from "@opencode/core/sandbox"
 import { InvalidRequestError, UnknownError, ServiceUnavailableError } from "@opencode/protocol/errors"
 import { Global } from "@opencode/util/global"
 import { HeapSnapshot } from "@opencode/util/heap-snapshot"
-import { Cause, Effect, Option, RcMap } from "effect"
+import { Cause, Effect, Option } from "effect"
 import { HttpApiBuilder } from "effect/http-api"
 import path from "node:path"
 import { Api } from "../api"
@@ -42,7 +42,7 @@ export const DebugHandler = HttpApiBuilder.group(Api, "server.debug", (handlers)
         "debug.location",
         Effect.fn(function* () {
           const locations = Option.getOrThrow(yield* Effect.serviceOption(LocationServiceMap.Service))
-          return Array.from(yield* RcMap.keys(locations.rcMap))
+          return yield* locations.keys
         }),
       )
       .handle(
@@ -60,20 +60,19 @@ export const DebugHandler = HttpApiBuilder.group(Api, "server.debug", (handlers)
 export const SandboxHandler = HttpApiBuilder.group(Api, "server.sandbox", (handlers) =>
   Effect.gen(function* () {
     const locations = yield* LocationServiceMap.Service
-    return handlers
-      .handle("sandbox.status", (ctx) =>
-        Effect.gen(function* () {
-          const sandbox = yield* Sandbox.Service
-          return yield* sandbox.status()
-        }).pipe(
-          Effect.provide(locations.get(requestRef(ctx.request))),
-          locationErrors,
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.failCause(Cause.fromReasons<never>(cause.reasons.filter(Cause.isInterruptReason)))
-              : Effect.fail(new ServiceUnavailableError({ message: Cause.pretty(cause), service: "sandbox" })),
-          ),
+    return handlers.handle("sandbox.status", (ctx) =>
+      Effect.gen(function* () {
+        const sandbox = yield* Sandbox.Service
+        return yield* sandbox.status()
+      }).pipe(
+        Effect.provide(locations.get(requestRef(ctx.request))),
+        locationErrors,
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(Cause.fromReasons<never>(cause.reasons.filter(Cause.isInterruptReason)))
+            : Effect.fail(new ServiceUnavailableError({ message: Cause.pretty(cause), service: "sandbox" })),
         ),
-      )
+      ),
+    )
   }),
 )

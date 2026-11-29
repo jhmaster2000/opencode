@@ -130,8 +130,17 @@ const make = (sandbox?: Sandbox.Interface) =>
     }) => {
       const program = Effect.scoped(
         Effect.gen(function* () {
-          // Hosted environments will resolve rg through their driver image; the spawner is the execution seam.
-          const executable = yield* sandbox?.enabled ? binary.standalone : binary.filepath
+          if (sandbox?.enabled && !input.environment.local)
+            return yield* failure("Remote searches are unavailable while sandboxing is enabled.")
+          const executable = sandbox?.enabled
+            ? yield* binary.standalone
+            : !input.environment.rg
+              ? yield* failure(`Search is not available on ${input.environment.id} yet.`)
+              : input.environment.local
+                ? yield* binary.filepath
+                : yield* input.environment.rg.pipe(
+                    Effect.mapError((cause) => failure(`Unable to resolve ripgrep on ${input.environment.id}`, cause)),
+                  )
           const launch = sandbox?.enabled ? yield* sandbox.search(executable, input.cwd) : undefined
           const handle = yield* input.environment.spawner.spawn(
             ChildProcess.make(launch?.command ?? executable, [...(launch?.args ?? []), ...input.args], {
@@ -274,10 +283,7 @@ const make = (sandbox?: Sandbox.Interface) =>
                     return {
                       ...match.data,
                       lines: {
-                        text:
-                          lines.length > MAX_LINE_CHARS
-                            ? TextBoundary.head(lines, MAX_LINE_CHARS) + "..."
-                            : lines,
+                        text: lines.length > MAX_LINE_CHARS ? TextBoundary.head(lines, MAX_LINE_CHARS) + "..." : lines,
                       },
                       path: { text: normalizePath(rawText(match.data.path)) },
                       submatches: match.data.submatches.slice(0, MAX_SUBMATCHES).map((submatch) => ({

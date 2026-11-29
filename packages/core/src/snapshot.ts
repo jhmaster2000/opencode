@@ -6,6 +6,7 @@ import { Clock, Context, Effect, Fiber, Layer, Schema, Scope } from "effect"
 import { FileDiff } from "@opencode/schema/file-diff"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Sandbox } from "./sandbox.js"
+import { Environment } from "./environment/index.js"
 import { Git } from "./git.js"
 import { Global } from "@opencode/util/global"
 import { Location } from "./location.js"
@@ -70,9 +71,20 @@ export interface Interface extends State.Transformable<Editor> {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Snapshot") {}
 
+const noop: Interface = {
+  transform: () => Effect.succeed({ dispose: Effect.void }),
+  reload: () => Effect.void,
+  capture: () => Effect.undefined,
+  files: () => Effect.succeed([]),
+  diff: () => Effect.succeed([]),
+  restore: () => Effect.void,
+}
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
+    const environment = yield* Environment.Service
+    if (!environment.local) return Service.of(noop)
     const fs = yield* FSUtil.Service
     const git = yield* Git.Service
     const global = yield* Global.Service
@@ -227,20 +239,10 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [FSUtil.node, Git.node, Global.node, Location.node, Sandbox.node],
+  deps: [Environment.node, FSUtil.node, Git.node, Global.node, Location.node, Sandbox.node],
 })
 
-export const noopLayer = Layer.succeed(
-  Service,
-  Service.of({
-    transform: () => Effect.succeed({ dispose: Effect.void }),
-    reload: () => Effect.void,
-    capture: () => Effect.undefined,
-    files: () => Effect.succeed([]),
-    diff: () => Effect.succeed([]),
-    restore: () => Effect.void,
-  }),
-)
+export const noopLayer = Layer.succeed(Service, Service.of(noop))
 
 function failure(operation: Error["operation"], cause: unknown) {
   if (cause instanceof Error && cause.operation === operation) return cause

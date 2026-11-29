@@ -1,19 +1,19 @@
 export * as ShellTool from "./shell.js"
 
+import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { SystemPart, ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
-import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Shell as ShellSchema } from "@opencode/schema/shell"
 import type { Tool } from "@opencode/schema/tool"
-import { Clock, Deferred, Effect, Fiber, Option, Schema, Struct } from "effect"
-import { Config } from "../../config.js"
-import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
+import { Clock, Deferred, Effect, Fiber, Option, Schema, Stream, Struct } from "effect"
+import { Agent } from "../../agent.js"
+import { Bus } from "../../bus.js"
+import { CodeModeTool } from "../../codemode/tool.js"
 import { Environment } from "../../environment/index.js"
 import { Flag } from "../../flag.js"
 import { Job } from "../../job.js"
 import { FileAccess } from "../../file-access.js"
-import { Location } from "../../location.js"
 import { Permission } from "../../permission.js"
 import { NonNegativeInt } from "../../schema.js"
 import { Session } from "../../session.js"
@@ -116,9 +116,9 @@ const StructuredOutput = Schema.Struct({
       "The exit code once the command has exited: 0 means success. null while it is still running, or when a signal ended it.",
   }),
   signal: Schema.optionalKey(Schema.String).annotate({ description: "The signal that ended the command, if any" }),
-  output: Schema.String.annotate({
+  killed: Schema.optionalKey(Schema.String).annotate({
     description:
-      "Combined stdout and stderr as one string; there are no separate stdout or stderr fields. While shellID is present it is a notice instead, and the output streams to outputPath.",
+      "Why the command ended without an exit code, when the reason is known: the machine's worker restarted or lost the process, or the local process daemon stopped",
   }),
   outputPath: Schema.optionalKey(Schema.String).annotate({
     description: "File with the full output, when output was truncated or the command is running in the background",
@@ -126,11 +126,11 @@ const StructuredOutput = Schema.Struct({
   pid: Schema.optionalKey(NonNegativeInt).annotate({
     description: "Process ID while the command is running in the background",
   }),
-  killed: Schema.optionalKey(Schema.String).annotate({
-    description:
-      "Why the command ended without an exit code, when the reason is known: the machine's worker restarted or lost the process, or the local process daemon stopped",
-  }),
   wallTimeSeconds: Schema.Number.annotate({ description: "Seconds since the command started" }),
+  output: Schema.String.annotate({
+    description:
+      "Combined stdout and stderr as one string; there are no separate stdout or stderr fields. While shellID is present it is a notice instead, and the output streams to outputPath.",
+  }),
 })
 
 type Output = ReturnType<typeof ShellResult.output> & {
@@ -225,6 +225,28 @@ const notify = Effect.fnUntraced(function* (
   if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
 })
 
+// Waits for the command to end and reads what it printed.
+const finished = Effect.fnUntraced(function* (shell: Shell.Interface, info: ShellSchema.Info, sandboxed = false) {
+  const result = yield* shell.result(info)
+  if (!result.capture) return yield* new Shell.NotFoundError({ id: info.id })
+  const completed = result.info.time.completed ?? (yield* Clock.currentTimeMillis)
+  const output = ShellResult.output(result)
+  const hint =
+    sandboxed &&
+    !output.timeout &&
+    result.info.status !== "killed" &&
+    (output.exit !== 0 || output.signal !== undefined)
+      ? SandboxDiagnostics.hint(output.output)
+      : undefined
+  return {
+    ...output,
+    output: hint ? `${output.output}\n\n${hint}` : output.output,
+    status: "completed" as const,
+    wallTimeSeconds: wallTimeSeconds(result.info.time, completed),
+    ...(result.capture.truncated ? { outputPath: result.info.file } : {}),
+  }
+})
+
 // The job that waits on a command for its call (or its session, once backgrounded).
 const startJob = Effect.fnUntraced(function* (
   jobs: Job.Interface,
@@ -254,26 +276,7 @@ const startJob = Effect.fnUntraced(function* (
     },
     ...(input.notificationID ? { notificationID: input.notificationID } : {}),
     background: input.background,
-    run: Effect.gen(function* () {
-      const result = yield* shell.result(info)
-      if (!result.capture) return yield* new Shell.NotFoundError({ id: info.id })
-      const completed = result.info.time.completed ?? (yield* Clock.currentTimeMillis)
-      const output = ShellResult.output(result)
-      const hint =
-        input.sandboxed &&
-        !output.timeout &&
-        result.info.status !== "killed" &&
-        (output.exit !== 0 || output.signal !== undefined)
-          ? SandboxDiagnostics.hint(output.output)
-          : undefined
-      return {
-        ...output,
-        output: hint ? `${output.output}\n\n${hint}` : output.output,
-        status: "completed" as const,
-        wallTimeSeconds: wallTimeSeconds(result.info.time, completed),
-        ...(result.capture.truncated ? { outputPath: result.info.file } : {}),
-      }
-    }).pipe(
+    run: finished(shell, info, input.sandboxed).pipe(
       Effect.tap((output) => Deferred.succeed(settled, output)),
       Effect.map((output) => resultMessages(output, input.timeout?.()).join("\n\n")),
       // Interrupting the job (its registry closing) stops the command too, unless the server is handing its daemon
@@ -342,18 +345,15 @@ export const Plugin = {
   id: "opencode.tool.shell",
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
     const sessions = yield* Session.Service
+    const agents = yield* Agent.Service
     const jobs = yield* Job.Service
     const access = yield* FileAccess.Service
-    const environment = yield* Environment.Service
-    const location = yield* Location.Service
+    const currentWorkingDirectory = yield* Environment.workingDirectoryResolver
     const shell = yield* Shell.Service
     const shellSelect = yield* ShellSelect.Service
     const compatibleShell = shellSelect.resolve({ priority: "compat" })
     const permission = yield* Permission.Service
     const sandbox = yield* Sandbox.Service
-    const config = yield* Config.Service
-    // Internal plugins are not re-run on config changes, so reload the tool transform instead.
-    const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, ctx.tool.reload())
     const flags = yield* Flag.Service
 
     const prepare = Effect.fn("ShellTool.prepare")(function* (
@@ -361,6 +361,7 @@ export const Plugin = {
       context: Tool.Context,
       requested: { readonly cwd: string; readonly target: FileAccess.Target },
     ) {
+      const workingDirectory = yield* currentWorkingDirectory
       // Resolved before the hooks ran; only a hook that moved the working directory needs it resolved again. It always
       // resolves from a base, so a moved path is a plain path on the machine the command was asked for.
       const target =
@@ -369,8 +370,8 @@ export const Plugin = {
           : yield* access.resolve({
               path: invocation.cwd,
               base:
-                requested.target.environment.id === environment.id
-                  ? { absolute: location.directory, environment }
+                requested.target.environment.id === workingDirectory.environment.id
+                  ? workingDirectory
                   : requested.target,
               kind: "directory",
             })
@@ -380,7 +381,11 @@ export const Plugin = {
         command: invocation.command,
         program: invocation.shell,
         target,
-        local: target.environment.id === environment.id,
+        policy: Effect.gen(function* () {
+          const session = yield* sessions.get(context.sessionID)
+          const agent = yield* agents.resolve(context.agent)
+          return Permission.Policy.fromRules(agent?.permissions ?? [], session.permissions ?? [])
+        }),
       })
       yield* Effect.forEach(
         requests,
@@ -446,21 +451,30 @@ export const Plugin = {
       })
     })
 
+    // The descriptions name the selected shell, so they're rebuilt whenever it changes.
+    const bus = yield* Bus.Service
+    yield* bus.subscribe(ShellSelect.Event.Updated).pipe(
+      Stream.runForEach(() => ctx.tool.reload()),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+    const runSync = Effect.runSyncWith(yield* Effect.context())
     yield* ctx.tool
-      .transform((editor) =>
+      .transform((editor) => {
+        // Named in both the direct and the Code Mode description, so a model knows the shell either way.
+        const shellName = ShellSelect.name(runSync(compatibleShell))
         editor.add({
           name,
           // With full_codemode, shell is allowed in Code Mode and pinned so the catalog always lists it.
-          options: flags.resolve(loaded.entries).full_codemode.enabled
+          options: flags.current().full_codemode.enabled
             ? {
                 codemode: {
                   pinned: true,
-                  description: description(undefined, true, sandbox.enabled, sandbox.fullDiskRead),
+                  description: description(shellName, true, sandbox.enabled, sandbox.fullDiskRead),
                   input: codeModeInput(sandbox.enabled),
                 },
               }
             : { codemode: false },
-          description: description(undefined, false, sandbox.enabled, sandbox.fullDiskRead),
+          description: description(shellName, false, sandbox.enabled, sandbox.fullDiskRead),
           input: sandbox.enabled ? Input : StockInput,
           output: StructuredOutput,
           execute: (input, context) => {
@@ -499,13 +513,25 @@ export const Plugin = {
                     Effect.fail(new ToolFailure({ message: "Command interrupted by the user before it started." })),
                   ),
                 )
+                // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the
+                // command and fails the call, and the command gets no job the session could move to the background or
+                // be told about.
+                const timeoutBackgrounds = !background && context.automation === undefined
                 return yield* Effect.gen(function* () {
+                  const workingDirectory = yield* currentWorkingDirectory
                   // The same default `Shell.create` gives the hooks, so `prepare` can tell whether one moved it.
-                  const cwd = input.workdir ?? location.directory
+                  const cwd = input.workdir ?? workingDirectory.absolute
                   const target = yield* restore(
-                    Effect.raceFirst(access.resolve({ path: cwd, kind: "directory" }), stoppedBeforeStart),
+                    Effect.raceFirst(
+                      access.resolve({
+                        path: cwd,
+                        base: input.workdir === undefined ? workingDirectory : undefined,
+                        kind: "directory",
+                      }),
+                      stoppedBeforeStart,
+                    ),
                   )
-                  if (sandbox.enabled && target.environment.id !== environment.id)
+                  if (sandbox.enabled && !target.environment.local)
                     return yield* new ToolFailure({
                       message: "Remote machine commands are unavailable while sandboxing is enabled.",
                     })
@@ -518,8 +544,9 @@ export const Plugin = {
                       environment: target.environment,
                       timeout,
                       shell: yield* compatibleShell,
-                      metadata: { sessionID: context.sessionID },
-                      waited: !background,
+                      // The call in the transcript that started the command, so clients can tell whose it is.
+                      metadata: { sessionID: context.sessionID, callID: (yield* CodeModeTool.Parent) ?? context.id },
+                      waited: timeoutBackgrounds,
                       toolCall: {
                         sessionID: context.sessionID,
                         assistantMessageID: context.messageID,
@@ -558,11 +585,20 @@ export const Plugin = {
                             ),
                           )
                         // A foreground timeout moves the command to the background instead of stopping it.
-                        if (!background) invocation.timeout = 0
+                        if (timeoutBackgrounds) invocation.timeout = 0
                         if (sandbox.enabled) return yield* sandbox.prepare(invocation, escalated)
                       }),
                   )
                   yield* context.progress({ shellID: info.id })
+
+                  if (context.automation) {
+                    const output = yield* restore(finished(shell, info)).pipe(
+                      Effect.onInterrupt(() => shell.stop(info.id, "killed").pipe(Effect.ignore)),
+                    )
+                    if (output.timeout)
+                      return yield* new ToolFailure({ message: resultMessages(output, finalTimeout).join("\n\n") })
+                    return output
+                  }
 
                   const { job, settled } = yield* startJob(jobs, shell, {
                     sessionID: context.sessionID,
@@ -636,20 +672,14 @@ export const Plugin = {
               Effect.mapError(toolFailure(`Unable to execute command: ${input.command}`)),
             )
           },
-        }),
-      )
+        })
+      })
       .pipe(Effect.orDie)
 
     const hook = (event: SessionHooks["context"]) =>
       Effect.gen(function* () {
         const tool = event.tools[name]
         if (!tool) return
-        tool.description = description(
-          ShellSelect.name(yield* compatibleShell),
-          false,
-          sandbox.enabled,
-          sandbox.fullDiskRead,
-        )
         if (sandbox.enabled)
           event.system.push(
             SystemPart.make(
